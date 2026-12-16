@@ -33,6 +33,19 @@ def json_line(stream):
     return value
 
 
+def event_uuid(value):
+    """Return the canonical event UUID; it becomes part of a file name.
+
+    ansible-runner appends "_<counter>" when a play or task starts more than
+    once (serial, the free strategy, or a meta task run per host).
+    """
+    match = re.fullmatch('([^_]+)(_[0-9]{1,10})?', value)
+    try:
+        return str(uuid.UUID(match[1])) + (match[2] or '')
+    except (TypeError, ValueError) as exc:
+        raise ProtocolError('Invalid executor event UUID') from exc
+
+
 def safe_archive(stream, length, destination, *, task_input=False):
     archive_limit = MAX_TASK_INPUT if task_input else MAX_ARCHIVE
     expanded_limit = MAX_TASK_INPUT if task_input else MAX_EXPANDED
@@ -138,10 +151,7 @@ def receive(stream, private_data_dir, event_handler=None, status_handler=None, q
                     or not (event.startswith(('runner_', 'playbook_'))
                             or event in ('verbose', 'debug', 'warning', 'system_warning', 'deprecated', 'error'))):
                 raise ProtocolError('Invalid executor event')
-            try:
-                identifier = str(uuid.UUID(identifier))
-            except ValueError as exc:
-                raise ProtocolError('Invalid executor event UUID') from exc
+            identifier = event_uuid(identifier)
             data.pop('pid', None)
             data['uuid'] = identifier
             if not isinstance(data.get('event_data', {}), dict):
