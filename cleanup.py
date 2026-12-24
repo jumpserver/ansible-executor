@@ -15,18 +15,19 @@ MAX_ATTEMPTS = 3
 TRANSIENT_ERRORS = {errno.EAGAIN, errno.EINTR, errno.EBUSY, errno.ENOTEMPTY, errno.ESTALE}
 
 
+class CleanupError(OSError):
+    """Keep the errno for retries and a log-safe reason formatted at the source."""
+
+
 def error_detail(exc):
-    # File names and other task-controlled data must not reach the sshd log.
-    tb = exc.__traceback__
-    while tb.tb_next:
-        tb = tb.tb_next
-    where = f'{tb.tb_frame.f_code.co_name}:{tb.tb_lineno}'
-    detail = type(exc).__name__
+    if isinstance(exc, CleanupError):
+        return exc.strerror
     if isinstance(exc, OSError):
-        detail += f' errno={exc.errno} {errno.errorcode.get(exc.errno, "unknown")} {exc.strerror}'
-    elif isinstance(exc, RuntimeError):
-        detail += f' {exc}'
-    return f'{where} {detail}'
+        # Never log task-controlled file names.
+        return errno.errorcode.get(exc.errno, f'errno={exc.errno}')
+    if isinstance(exc, RuntimeError):
+        return str(exc)
+    return type(exc).__name__
 
 
 def open_proc_dir(pid):
@@ -77,7 +78,7 @@ def signal_as_uid(uid, pids):
         except ProcessLookupError:
             pass
         except OSError as exc:
-            raise OSError(exc.errno, f'kill pid={pid} {exc.strerror}') from exc
+            raise CleanupError(exc.errno, f'kill pid={pid} {error_detail(exc)}') from exc
 
 
 def run_sender(uid, pids, writer):
@@ -120,10 +121,9 @@ def wait_sender(child, deadline, errors):
             if status != 0:
                 code = os.waitstatus_to_exitcode(status)
                 detail = errors.read(512).decode('ascii', 'replace')
-                message = f'Unprivileged task cleanup failed (child={child} exit={code}) {detail}'
                 if detail and code in TRANSIENT_ERRORS:
-                    raise OSError(code, message)
-                raise RuntimeError(message)
+                    raise CleanupError(code, detail)
+                raise RuntimeError(detail or f'sender exit={code}')
             return
         if time.monotonic() >= deadline:
             # The helper is our own unreaped child, so its PID cannot be reused.
@@ -190,7 +190,7 @@ def clean_processes(uid, deadline):
             except (FileNotFoundError, ProcessLookupError):
                 pass
             except OSError as exc:
-                raise OSError(exc.errno, f'pid={entry.name} {exc.strerror}') from exc
+                raise CleanupError(exc.errno, f'pid={entry.name} {error_detail(exc)}') from exc
             finally:
                 if fd is not None:
                     os.close(fd)
@@ -215,8 +215,9 @@ def clean_home(uid, _deadline):
 
 
 def clean(uid, session='manual'):
+    prefix = f'jms-executor-clean uid={uid} {session}'
     if os.geteuid() != 0 or not 100001 <= uid <= 165535:
-        print(f'jms-executor-clean uid={uid} session={session} action=abort invalid identity', file=sys.stderr)
+        print(f'{prefix} abort invalid identity', file=sys.stderr)
         raise RuntimeError('Invalid cleanup identity')
     attempt = 1
     for stage, action in (('processes', clean_processes), ('home', clean_home), ('shared', clean_shared)):
@@ -230,16 +231,14 @@ def clean(uid, session='manual'):
                 delay = 0.1 * attempt
                 retry = (isinstance(exc, OSError) and exc.errno in TRANSIENT_ERRORS
                          and attempt < MAX_ATTEMPTS and time.monotonic() + delay < deadline)
-                print(f'jms-executor-clean uid={uid} session={session} stage={stage} '
-                      f'attempt={attempt}/{MAX_ATTEMPTS} action={"retry" if retry else "abort"} '
-                      f'{error_detail(exc)}', file=sys.stderr, flush=True)
+                print(f'{prefix}/{stage} {attempt}/{MAX_ATTEMPTS} '
+                      f'{"retry" if retry else "abort"} {error_detail(exc)}', file=sys.stderr, flush=True)
                 if not retry:
                     raise
                 time.sleep(delay)
                 attempt += 1
     if attempt > 1:
-        print(f'jms-executor-clean uid={uid} session={session} recovered attempt={attempt}',
-              file=sys.stderr, flush=True)
+        print(f'{prefix} {attempt}/{MAX_ATTEMPTS} recovered', file=sys.stderr, flush=True)
 
 
 if __name__ == '__main__':

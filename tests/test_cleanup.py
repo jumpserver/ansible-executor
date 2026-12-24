@@ -27,9 +27,21 @@ class CleanupTests(unittest.TestCase):
             self.assertEqual(kill.call_args_list, [call(100001, [123], 5), call(100001, [456], 5)])
             home.assert_called_once()
             shared.assert_called_once()
-            self.assertIn('uid=100001 session=open stage=processes attempt=1/3 action=retry', log.getvalue())
-            self.assertIn('EAGAIN', log.getvalue())
-            self.assertIn('recovered attempt=2', log.getvalue())
+            self.assertEqual(log.getvalue().splitlines(), [
+                'jms-executor-clean uid=100001 open/processes 1/3 retry EAGAIN',
+                'jms-executor-clean uid=100001 open 2/3 recovered',
+            ])
+
+    def test_sender_error_is_reported_once(self):
+        for code, detail, expected in (
+                (errno.EAGAIN, b'EAGAIN', 'EAGAIN'),
+                (1, b'kill pid=123 EPERM', 'kill pid=123 EPERM'),
+                (1, b'', 'sender exit=1')):
+            with self.subTest(code=code), patch.object(cleanup.os, 'waitpid', return_value=(42, code << 8)):
+                with self.assertRaises((OSError, RuntimeError)) as raised:
+                    cleanup.wait_sender(42, 5, io.BytesIO(detail))
+                self.assertEqual(cleanup.error_detail(raised.exception), expected)
+                self.assertEqual(isinstance(raised.exception, OSError), code == errno.EAGAIN)
 
     def test_process_and_file_cleanup_share_two_retries(self):
         with patch.object(cleanup.os, 'geteuid', return_value=0), \
@@ -45,7 +57,7 @@ class CleanupTests(unittest.TestCase):
             self.assertEqual(files.call_count, 2)
             self.assertEqual(files.call_args_list[0], files.call_args_list[1])
             shared.assert_not_called()
-            self.assertIn('session=close stage=home attempt=3/3 action=abort', log.getvalue())
+            self.assertIn('close/home 3/3 abort EBUSY', log.getvalue())
             self.assertNotIn('secret', log.getvalue())
 
     def test_no_retry_on_permission_error_or_exhausted_deadline(self):
@@ -60,7 +72,7 @@ class CleanupTests(unittest.TestCase):
                 probe.assert_called_once()
                 files.assert_not_called()
                 sleep.assert_not_called()
-                self.assertIn('attempt=1/3 action=abort', log.getvalue())
+                self.assertIn(f'1/3 abort {errno.errorcode[code]}', log.getvalue())
 
     def test_only_two_enosys_errors_select_uid_cleanup(self):
         missing = OSError(errno.ENOSYS, 'unsupported')

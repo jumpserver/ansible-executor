@@ -337,11 +337,12 @@ print('ISOLATION_OK')
         self.assertNotEqual(self.ssh('jms_16', 'jms-executor-info', check=False).returncode, 0)
         logs = run('docker', 'logs', self.name)
         failures = [line for line in (logs.stdout + logs.stderr).splitlines()
-                    if b'uid=100016 session=open stage=shared' in line]
-        self.assertEqual(len(failures), 3, failures)
-        for index, action in enumerate(('retry', 'retry', 'abort'), 1):
-            self.assertIn(f'attempt={index}/3 action={action}'.encode(), failures[index - 1])
-            self.assertIn(b'ENOTEMPTY', failures[index - 1])
+                    if b'uid=100016 open/shared' in line]
+        self.assertEqual(failures, [
+            b'jms-executor-clean uid=100016 open/shared 1/3 retry ENOTEMPTY',
+            b'jms-executor-clean uid=100016 open/shared 2/3 retry ENOTEMPTY',
+            b'jms-executor-clean uid=100016 open/shared 3/3 abort ENOTEMPTY',
+        ])
         self.assertNotIn(directory.encode(), logs.stdout + logs.stderr)
         self.container('unlink', directory + '/other')
         self.assertEqual(self.ssh('jms_16', 'jms-executor-info').returncode, 0)
@@ -385,8 +386,7 @@ try:
         try:
             cleanup['kill_as_uid'](100012, [pid], time.monotonic() + 5)
         except RuntimeError as exc:
-            assert 'cleanup failed' in str(exc)
-            assert 'EPERM' in str(exc) and f'kill pid={pid}' in str(exc), exc
+            assert str(exc) == f'kill pid={pid} EPERM', exc
         else:
             raise AssertionError('Expected foreign PID to be rejected')
         assert other.poll() is None
