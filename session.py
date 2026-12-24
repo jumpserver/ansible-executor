@@ -29,6 +29,7 @@ def prepare_session():
     # OpenSSH drops credentials. Verify capabilities, then prevent any exec-time
     # privilege gain through setuid binaries or file capabilities.
     status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
+    status.setdefault('CapAmb', '0')  # CapAmb was added upstream in Linux 4.3.
     if any(int(status[name].strip(), 16) for name in ('CapEff', 'CapPrm', 'CapAmb')):
         raise RuntimeError('Task retained Linux capabilities')
     libc = ctypes.CDLL(None, use_errno=True)

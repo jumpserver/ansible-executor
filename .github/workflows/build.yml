@@ -106,6 +106,13 @@ jobs:
         run: |
           python3 tests/integration.py
           python3 tests/sdk_integration.py
+      - name: Check cleanup without pidfd_open or pidfd_send_signal
+        env:
+          JMS_EXECUTOR_TEST_IMAGE: ${{ env.TEST_IMAGE }}
+          JMS_EXECUTOR_TEST_NO_PIDFD: 'both'
+        run: |
+          python3 tests/integration.py
+          python3 tests/sdk_integration.py
       - name: Install crane
         run: |
           arch=$(uname -m)

@@ -34,8 +34,11 @@ Allow disk space for both archives and extracted files across concurrent jobs.
 
 Run these commands from the repository root with Docker and an OpenSSH client.
 The SSH daemon starts as root inside the container and drops privileges for jobs.
-Session cleanup requires PID file descriptor signaling (`pidfd_send_signal`)
-from the Linux kernel and container policy.
+Session cleanup uses `pidfd_send_signal` with a pidfd or a `/proc/PID` directory
+descriptor. If both pidfd calls return `ENOSYS`, a helper drops privileges to the
+leased UID to stop its processes. Keep the executor in its own PID namespace
+with a complete view of its processes. Permission errors or surviving processes
+prevent UID reuse.
 
 ### 1. Build and start the executor
 

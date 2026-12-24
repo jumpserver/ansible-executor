@@ -12,19 +12,26 @@ spec.loader.exec_module(cleanup)
 
 
 class CleanupTests(unittest.TestCase):
-    def test_native_pidfd_open_is_used_when_available(self):
+    def test_only_two_enosys_errors_select_uid_cleanup(self):
+        missing = OSError(errno.ENOSYS, 'unsupported')
         with patch.object(cleanup.os, 'pidfd_open', create=True, return_value=42) as native, \
-                patch.object(cleanup.os, 'open') as proc:
-            self.assertEqual(cleanup.open_pidfd(123), 42)
-        native.assert_called_once_with(123)
-        proc.assert_not_called()
-
-    def test_enosys_uses_a_proc_directory_handle(self):
-        with patch.object(cleanup.os, 'pidfd_open', create=True, side_effect=OSError(errno.ENOSYS, 'unsupported')), \
-                patch.object(cleanup.os, 'open', return_value=42) as proc:
-            self.assertEqual(cleanup.open_pidfd(123), 42)
-        proc.assert_called_once_with('/proc/123', cleanup.os.O_RDONLY | cleanup.os.O_DIRECTORY
-                                     | cleanup.os.O_CLOEXEC | cleanup.os.O_NOFOLLOW)
+                patch.object(cleanup.os, 'open', return_value=43) as proc, \
+                patch.object(cleanup.os, 'close') as close, \
+                patch.object(cleanup.signal, 'pidfd_send_signal', create=True) as send:
+            self.assertIs(cleanup.probe_pidfd(), native)
+            proc.assert_not_called()
+            native.side_effect = missing
+            self.assertIs(cleanup.probe_pidfd(), cleanup.open_proc_dir)
+            proc.assert_called_once_with(f'/proc/{cleanup.os.getpid()}', cleanup.os.O_RDONLY
+                                         | cleanup.os.O_DIRECTORY | cleanup.os.O_CLOEXEC | cleanup.os.O_NOFOLLOW)
+            send.side_effect = missing
+            self.assertIsNone(cleanup.probe_pidfd())
+            self.assertEqual(send.call_args_list, [call(42, 0), call(43, 0), call(43, 0)])
+            self.assertEqual(close.call_args_list, [call(42), call(43), call(43)])
+            for error in (errno.EPERM, errno.EACCES):
+                send.side_effect = PermissionError(error, 'denied')
+                with self.assertRaises(PermissionError):
+                    cleanup.probe_pidfd()
 
     def test_permission_and_resource_errors_do_not_enable_the_fallback(self):
         for error in (errno.EPERM, errno.EMFILE):
@@ -32,7 +39,7 @@ class CleanupTests(unittest.TestCase):
                     patch.object(cleanup.os, 'pidfd_open', create=True, side_effect=OSError(error, 'failure')), \
                     patch.object(cleanup.os, 'open') as proc:
                 with self.assertRaises(OSError) as raised:
-                    cleanup.open_pidfd(123)
+                    cleanup.probe_pidfd()
                 self.assertEqual(raised.exception.errno, error)
                 proc.assert_not_called()
 
@@ -41,10 +48,10 @@ class CleanupTests(unittest.TestCase):
         statuses = {
             target / 'status': 'Uid:\t100001\t100001\t100001\t100001\nState:\tS\n',
             other / 'status': 'Uid:\t100002\t100002\t100002\t100002\nState:\tS\n',
-            zombie / 'status': 'Uid:\t100001\t100001\t100001\t100001\nState:\tZ\n',
+            zombie / 'status': 'Uid:\t100001\t100001\t100001\t100001\nState:\tZ\nThreads:\t1\n',
         }
         with patch.object(cleanup.os, 'geteuid', return_value=0), \
-                patch.object(cleanup, 'open_pidfd', return_value=42), \
+                patch.object(cleanup.os, 'pidfd_open', create=True, return_value=42), \
                 patch.object(cleanup.os, 'close') as close, \
                 patch.object(Path, 'iterdir', side_effect=[[target, other, zombie], []]), \
                 patch.object(Path, 'read_text', autospec=True, side_effect=lambda path: statuses[path]), \
@@ -78,6 +85,60 @@ class CleanupTests(unittest.TestCase):
         self.run_cleanup(survives=True)
         self.run_cleanup(failure=OSError(errno.ENOSYS, 'pidfd_send_signal unavailable'))
         self.run_cleanup(failure=PermissionError(errno.EPERM, 'pidfd_send_signal denied'))
+
+    def test_legacy_cleanup_rescans_and_refuses_reuse_on_failure(self):
+        pid = Path('/proc/123')
+        with patch.object(cleanup.os, 'geteuid', return_value=0), \
+                patch.object(cleanup, 'probe_pidfd', return_value=None), \
+                patch.object(Path, 'iterdir', side_effect=[[pid], [pid], []]), \
+                patch.object(Path, 'read_text', return_value='Uid:\t100001\t100001\t100001\t100001\nState:\tS\n'), \
+                patch.object(cleanup, 'kill_as_uid', side_effect=[None, RuntimeError('failed')]) as kill, \
+                patch.object(cleanup, 'clean_shared') as shared, \
+                patch.object(cleanup.shutil, 'rmtree') as remove_home, \
+                patch.object(cleanup.time, 'monotonic', return_value=1), patch.object(cleanup.time, 'sleep'):
+            with self.assertRaisesRegex(RuntimeError, 'failed'):
+                cleanup.clean(100001)
+            self.assertEqual(kill.call_args_list, [call(100001, [123], 6)] * 2)
+            shared.assert_not_called()
+            remove_home.assert_not_called()
+
+    def test_mixed_credentials_block_legacy_cleanup(self):
+        with patch.object(cleanup.os, 'geteuid', return_value=0), \
+                patch.object(cleanup, 'probe_pidfd', return_value=None), \
+                patch.object(Path, 'iterdir', return_value=[Path('/proc/123')]), \
+                patch.object(Path, 'read_text', return_value='Uid:\t0\t0\t0\t100001\nState:\tS\n'), \
+                patch.object(cleanup, 'kill_as_uid') as kill:
+            with self.assertRaisesRegex(RuntimeError, 'Mixed task credentials'):
+                cleanup.clean(100001)
+            kill.assert_not_called()
+
+    def test_sender_must_drop_all_privileges_before_signaling(self):
+        uid = 100001
+        with patch.object(cleanup.os, 'setgroups'), \
+                patch.object(cleanup.os, 'setresuid', create=True), \
+                patch.object(cleanup.os, 'setresgid', create=True), \
+                patch.object(cleanup.os, 'getresgid', create=True, return_value=(uid,) * 3), \
+                patch.object(cleanup.os, 'getresuid', create=True, return_value=(uid, uid, 0)) as ids, \
+                patch.object(cleanup.os, 'getgroups', return_value=[]), \
+                patch.object(cleanup.ctypes, 'CDLL') as libc, \
+                patch.object(Path, 'read_text', return_value='CapInh: 0\nCapEff: 20\nCapPrm: 20\nCapAmb: 0') as status, \
+                patch.object(cleanup.os, 'kill') as kill:
+            with self.assertRaisesRegex(RuntimeError, 'credentials'):
+                cleanup.signal_as_uid(uid, [123])
+            ids.return_value = (uid,) * 3
+            libc.return_value.prctl.return_value = 0
+            with self.assertRaisesRegex(RuntimeError, 'capabilities'):
+                cleanup.signal_as_uid(uid, [123])
+            status.return_value = 'CapInh: 0\nCapEff: 0\nCapPrm: 0\nCapAmb: 1'
+            with self.assertRaisesRegex(RuntimeError, 'capabilities'):
+                cleanup.signal_as_uid(uid, [123])
+            status.return_value = 'CapInh: 0\nCapEff: 0'
+            with self.assertRaisesRegex(KeyError, 'CapPrm'):
+                cleanup.signal_as_uid(uid, [123])
+            kill.assert_not_called()
+            status.return_value = 'CapInh: 0\nCapEff: 0\nCapPrm: 0'
+            cleanup.signal_as_uid(uid, [123])
+            kill.assert_called_once_with(123, signal.SIGKILL)
 
 
 if __name__ == '__main__':
