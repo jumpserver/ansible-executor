@@ -16,6 +16,7 @@ import uuid
 
 
 IMAGE = os.environ.get('JMS_EXECUTOR_TEST_IMAGE', 'jumpserver-executor-ssh:test')
+NO_PIDFD = os.environ.get('JMS_EXECUTOR_TEST_NO_PIDFD')
 
 
 def run(*args, input=None, check=True):
@@ -35,8 +36,9 @@ class ExecutorSSHTest(unittest.TestCase):
         cls.name = 'jms-executor-test-' + uuid.uuid4().hex[:12]
         legacy_args = []
         legacy_command = []
-        if os.environ.get('JMS_EXECUTOR_TEST_NO_PIDFD') == '1':
+        if NO_PIDFD in ('1', 'both'):
             legacy_args = [
+                '-e', f'JMS_EXECUTOR_TEST_NO_PIDFD={NO_PIDFD}',
                 '--mount', f'type=bind,src={Path(__file__).with_name("no_pidfd.py").resolve()},dst=/no_pidfd.py,readonly',
                 '--entrypoint', '/usr/bin/python3',
             ]
@@ -218,7 +220,7 @@ class ExecutorSSHTest(unittest.TestCase):
         pid = int(pid.stdout)
         try:
             code = f'''
-import os, pathlib
+import ctypes, os, pathlib
 assert os.getuid() == 100001
 assert 'B_SECRET' not in os.environ and 'EXECUTOR_SERVICE_SECRET' not in os.environ
 for path in ['/home/jms-executor/jms_2/secret', '/proc/{pid}/environ',
@@ -237,8 +239,8 @@ else:
     raise AssertionError('Cross-user signal permission granted')
 for path in ['/run/jms-executor/authorized_keys', '/usr/local/libexec/jms-executor-session']:
     assert not os.access(path, os.W_OK), path
-status = pathlib.Path('/proc/self/status').read_text()
-assert 'NoNewPrivs:\\t1' in status
+# Linux 3.10 supports PR_GET_NO_NEW_PRIVS but may omit NoNewPrivs from /proc.
+assert ctypes.CDLL(None).prctl(39, 0, 0, 0, 0) == 1
 pathlib.Path('owned-by-a').write_text('private')
 assert pathlib.Path('owned-by-a').stat().st_uid == 100001
 print('ISOLATION_OK')
@@ -320,6 +322,84 @@ print('ISOLATION_OK')
         status = self.container('cat', f'/proc/{int(orphan.stdout)}/status', check=False)
         self.assertTrue(status.returncode != 0 or b'State:\tZ' in status.stdout)
 
+    def run_cleanup_test(self, script):
+        # docker exec does not inherit the filter installed by the entrypoint.
+        wrapper = ('/no_pidfd.py', '/usr/bin/python3') if NO_PIDFD in ('1', 'both') else ()
+        result = self.container('/usr/bin/python3', *wrapper, '-I', '-c', script, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+
+    def test_busy_directory_exhausts_retries_before_uid_reuse(self):
+        directory = '/tmp/jms-cleanup-private-name'
+        self.container('mkdir', directory)
+        self.container('chown', '100016:100016', directory)
+        # A file owned by another UID must survive, leaving the directory nonempty.
+        self.container('touch', directory + '/other')
+        self.assertNotEqual(self.ssh('jms_16', 'jms-executor-info', check=False).returncode, 0)
+        logs = run('docker', 'logs', self.name)
+        failures = [line for line in (logs.stdout + logs.stderr).splitlines()
+                    if b'uid=100016 open/shared' in line]
+        self.assertEqual(failures, [
+            b'jms-executor-clean uid=100016 open/shared 1/3 retry ENOTEMPTY',
+            b'jms-executor-clean uid=100016 open/shared 2/3 retry ENOTEMPTY',
+            b'jms-executor-clean uid=100016 open/shared 3/3 abort ENOTEMPTY',
+        ])
+        self.assertNotIn(directory.encode(), logs.stdout + logs.stderr)
+        self.container('unlink', directory + '/other')
+        self.assertEqual(self.ssh('jms_16', 'jms-executor-info').returncode, 0)
+        self.wait_removed(directory)
+
+    def test_zombie_leader_with_live_thread_is_cleaned(self):
+        self.run_cleanup_test('''
+from pathlib import Path
+import runpy, subprocess, time
+cleanup = runpy.run_path('/usr/local/libexec/jms-executor-clean')
+code = ('import ctypes, threading, time; '
+        'threading.Thread(target=time.sleep, args=(60,)).start(); '
+        'ctypes.CDLL(None).pthread_exit(None)')
+proc = subprocess.Popen(['/usr/bin/python3', '-c', code], user=100015, group=100015, extra_groups=())
+try:
+    for _ in range(100):
+        fields = dict(line.split(':', 1) for line in Path(f'/proc/{proc.pid}/status').read_text().splitlines())
+        if fields['State'].strip().startswith('Z') and int(fields['Threads']) > 1:
+            break
+        time.sleep(0.02)
+    else:
+        raise AssertionError('Expected a zombie thread-group leader with a live thread')
+    cleanup['clean'](100015)
+    assert proc.wait(timeout=2) == -9
+finally:
+    proc.kill()
+    proc.wait()
+''')
+
+    @unittest.skipUnless(NO_PIDFD == 'both', 'Requires both pidfd calls to be unavailable')
+    def test_uid_cleanup_cannot_signal_reused_foreign_pids(self):
+        self.run_cleanup_test('''
+import os, runpy, subprocess, time
+cleanup = runpy.run_path('/usr/local/libexec/jms-executor-clean')
+assert cleanup['probe_pidfd']() is None
+other = subprocess.Popen(['/usr/bin/sleep', '60'], user=100013, group=100013, extra_groups=())
+owned = subprocess.Popen(['/usr/bin/sleep', '60'], user=100012, group=100012, extra_groups=())
+try:
+    # A foreign PID in the batch models a PID reused after the privileged scan.
+    for pid in (other.pid, os.getpid()):
+        try:
+            cleanup['kill_as_uid'](100012, [pid], time.monotonic() + 5)
+        except RuntimeError as exc:
+            assert str(exc) == f'kill pid={pid} EPERM', exc
+        else:
+            raise AssertionError('Expected foreign PID to be rejected')
+        assert other.poll() is None
+    cleanup['kill_as_uid'](100012, [owned.pid], time.monotonic() + 5)
+    assert owned.wait(timeout=2) == -9
+    assert other.poll() is None
+finally:
+    for child in (other, owned):
+        child.kill()
+        child.wait()
+''')
+
+    @unittest.skipIf(NO_PIDFD == 'both', 'Requires pidfd_send_signal')
     def test_process_handle_remains_bound_after_exit(self):
         script = '''
 import os, runpy, signal, subprocess
@@ -328,7 +408,7 @@ other = subprocess.Popen(['/usr/bin/sleep', '60'], user=100013, group=100013, ex
 owned = subprocess.Popen(['/usr/bin/sleep', '60'], user=100012, group=100012, extra_groups=())
 fd = None
 try:
-    fd = cleanup['open_pidfd'](owned.pid)
+    fd = cleanup['probe_pidfd']()(owned.pid)
     signal.pidfd_send_signal(fd, signal.SIGKILL)
     assert owned.wait(timeout=5) == -9
     try:
@@ -346,8 +426,7 @@ finally:
             child.kill()
         child.wait()
 '''
-        wrapper = ('/no_pidfd.py', '/usr/bin/python3') if os.environ.get('JMS_EXECUTOR_TEST_NO_PIDFD') == '1' else ()
-        self.container('/usr/bin/python3', *wrapper, '-I', '-c', script)
+        self.run_cleanup_test(script)
 
 
 if __name__ == '__main__':

@@ -28,8 +28,10 @@
 ## 快速开始
 
 在仓库根目录运行以下命令，需要 Docker 和 OpenSSH 客户端。SSH 服务在容器内以
-root 启动，任务以非 root 身份运行。会话清理要求 Linux 内核和容器策略允许通过
-PID 文件描述符发送信号（`pidfd_send_signal`）。
+root 启动，任务以非 root 身份运行。清理程序通过 pidfd 或 `/proc/PID` 目录描述符
+调用 `pidfd_send_signal`。仅当两个 pidfd 系统调用都返回 `ENOSYS` 时，清理子进程才会
+降权到任务 UID 终止残留进程。执行器应使用独立的 PID 命名空间，且清理程序必须能
+看到其中的全部进程。权限受限或仍有进程存活时，执行器会拒绝复用该 UID。
 
 ### 1. 构建并启动执行器
 
