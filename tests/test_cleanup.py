@@ -1,5 +1,6 @@
 import errno
 import importlib.util
+import io
 from pathlib import Path
 import signal
 import unittest
@@ -12,6 +13,55 @@ spec.loader.exec_module(cleanup)
 
 
 class CleanupTests(unittest.TestCase):
+    def test_transient_error_rescans_processes_and_preserves_deadline(self):
+        first, second = Path('/proc/123'), Path('/proc/456')
+        with patch.object(cleanup.os, 'geteuid', return_value=0), \
+                patch.object(cleanup, 'probe_pidfd', return_value=None), \
+                patch.object(Path, 'iterdir', side_effect=[[first], [second], []]), \
+                patch.object(Path, 'read_text', return_value='Uid: 100001 100001 100001 100001\nState: S'), \
+                patch.object(cleanup, 'kill_as_uid', side_effect=[OSError(errno.EAGAIN, 'busy'), None]) as kill, \
+                patch.object(cleanup, 'clean_home') as home, patch.object(cleanup, 'clean_shared') as shared, \
+                patch.object(cleanup.time, 'monotonic', side_effect=[0, 1, 2, 3, 4]), \
+                patch.object(cleanup.time, 'sleep'), patch.object(cleanup.sys, 'stderr', io.StringIO()) as log:
+            cleanup.clean(100001, 'open')
+            self.assertEqual(kill.call_args_list, [call(100001, [123], 5), call(100001, [456], 5)])
+            home.assert_called_once()
+            shared.assert_called_once()
+            self.assertIn('uid=100001 session=open stage=processes attempt=1/3 action=retry', log.getvalue())
+            self.assertIn('EAGAIN', log.getvalue())
+            self.assertIn('recovered attempt=2', log.getvalue())
+
+    def test_process_and_file_cleanup_share_two_retries(self):
+        with patch.object(cleanup.os, 'geteuid', return_value=0), \
+                patch.object(cleanup, 'clean_processes', side_effect=[OSError(errno.EINTR, 'interrupted'), None]) as scan, \
+                patch.object(cleanup, 'clean_home', side_effect=OSError(errno.EBUSY, 'busy', '/tmp/secret')) as files, \
+                patch.object(cleanup, 'clean_shared') as shared, \
+                patch.object(cleanup.time, 'sleep') as sleep, patch.object(cleanup.sys, 'stderr', io.StringIO()) as log:
+            with self.assertRaises(OSError) as raised:
+                cleanup.clean(100001, 'close')
+            self.assertEqual(raised.exception.errno, errno.EBUSY)
+            self.assertEqual(sleep.call_args_list, [call(0.1), call(0.2)])
+            self.assertEqual(scan.call_count, 2)
+            self.assertEqual(files.call_count, 2)
+            self.assertEqual(files.call_args_list[0], files.call_args_list[1])
+            shared.assert_not_called()
+            self.assertIn('session=close stage=home attempt=3/3 action=abort', log.getvalue())
+            self.assertNotIn('secret', log.getvalue())
+
+    def test_no_retry_on_permission_error_or_exhausted_deadline(self):
+        for code in (errno.EPERM, errno.EACCES, errno.EAGAIN):
+            with self.subTest(code=code), patch.object(cleanup.os, 'geteuid', return_value=0), \
+                    patch.object(cleanup, 'probe_pidfd', side_effect=OSError(code, 'failure')) as probe, \
+                    patch.object(cleanup.time, 'monotonic', side_effect=[0, 4.99] if code == errno.EAGAIN else [0]), \
+                    patch.object(cleanup.time, 'sleep') as sleep, patch.object(cleanup, 'clean_home') as files, \
+                    patch.object(cleanup.sys, 'stderr', io.StringIO()) as log:
+                with self.assertRaises(OSError):
+                    cleanup.clean(100001)
+                probe.assert_called_once()
+                files.assert_not_called()
+                sleep.assert_not_called()
+                self.assertIn('attempt=1/3 action=abort', log.getvalue())
+
     def test_only_two_enosys_errors_select_uid_cleanup(self):
         missing = OSError(errno.ENOSYS, 'unsupported')
         with patch.object(cleanup.os, 'pidfd_open', create=True, return_value=42) as native, \
@@ -61,7 +111,7 @@ class CleanupTests(unittest.TestCase):
                 patch.object(cleanup.signal, 'pidfd_send_signal', create=True, side_effect=failure) as send, \
                 patch.object(cleanup, 'clean_shared') as shared, \
                 patch.object(cleanup.time, 'sleep'), \
-                patch.object(cleanup.time, 'monotonic', side_effect=[0, 6] if survives else [0, 1, 2]):
+                patch.object(cleanup.time, 'monotonic', side_effect=[0, 6] if survives else [0, 1, 2, 3]):
             if survives or failure:
                 with self.assertRaises(OSError if failure else RuntimeError):
                     cleanup.clean(100001)

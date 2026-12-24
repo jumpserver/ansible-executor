@@ -11,6 +11,24 @@ import sys
 import time
 
 
+MAX_ATTEMPTS = 3
+TRANSIENT_ERRORS = {errno.EAGAIN, errno.EINTR, errno.EBUSY, errno.ENOTEMPTY, errno.ESTALE}
+
+
+def error_detail(exc):
+    # File names and other task-controlled data must not reach the sshd log.
+    tb = exc.__traceback__
+    while tb.tb_next:
+        tb = tb.tb_next
+    where = f'{tb.tb_frame.f_code.co_name}:{tb.tb_lineno}'
+    detail = type(exc).__name__
+    if isinstance(exc, OSError):
+        detail += f' errno={exc.errno} {errno.errorcode.get(exc.errno, "unknown")} {exc.strerror}'
+    elif isinstance(exc, RuntimeError):
+        detail += f' {exc}'
+    return f'{where} {detail}'
+
+
 def open_proc_dir(pid):
     return os.open(f'/proc/{pid}', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
 
@@ -58,27 +76,54 @@ def signal_as_uid(uid, pids):
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except OSError as exc:
+            raise OSError(exc.errno, f'kill pid={pid} {exc.strerror}') from exc
+
+
+def run_sender(uid, pids, writer):
+    code = 1
+    try:
+        # An orphaned sender must hold PAM's lease (fd 3) until it exits.
+        # Preserve only the lease and the private error pipe, never sshd's stdio.
+        writer = os.dup2(writer, 4)
+        os.closerange(0, 3)
+        os.closerange(5, max(map(int, os.listdir('/proc/self/fd'))) + 1)
+        signal_as_uid(uid, pids)
+        code = 0
+    except BaseException as exc:
+        # The parent reads after waitpid. One bounded write fits in an empty pipe.
+        os.write(writer, error_detail(exc).encode('ascii', 'replace')[:512])
+        if isinstance(exc, OSError) and exc.errno in TRANSIENT_ERRORS:
+            code = exc.errno
+    finally:
+        os._exit(code)
 
 
 def kill_as_uid(uid, pids, deadline):
     # Keep the sender waitable even when launched from a monitor ignoring SIGCHLD.
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-    child = os.fork()
-    if child == 0:
+    reader, writer = os.pipe()
+    with os.fdopen(reader, 'rb') as errors:
         try:
-            # Preserve only PAM's lease guard (fd 3) until _exit. An orphaned,
-            # paused sender must not be able to signal a later user of this UID.
-            os.closerange(0, 3)
-            os.closerange(4, max(map(int, os.listdir('/proc/self/fd'))) + 1)
-            signal_as_uid(uid, pids)
-        except BaseException:
-            os._exit(1)
-        os._exit(0)
+            child = os.fork()
+            if child == 0:
+                run_sender(uid, pids, writer)
+        finally:
+            os.close(writer)
+        wait_sender(child, deadline, errors)
+
+
+def wait_sender(child, deadline, errors):
     while True:
         done, status = os.waitpid(child, os.WNOHANG)
         if done:
             if status != 0:
-                raise RuntimeError('Unprivileged task cleanup failed')
+                code = os.waitstatus_to_exitcode(status)
+                detail = errors.read(512).decode('ascii', 'replace')
+                message = f'Unprivileged task cleanup failed (child={child} exit={code}) {detail}'
+                if detail and code in TRANSIENT_ERRORS:
+                    raise OSError(code, message)
+                raise RuntimeError(message)
             return
         if time.monotonic() >= deadline:
             # The helper is our own unreaped child, so its PID cannot be reused.
@@ -115,11 +160,8 @@ def clean_shared(uid, deadline):
                     pass
 
 
-def clean(uid):
-    if os.geteuid() != 0 or not 100001 <= uid <= 165535:
-        raise RuntimeError('Invalid cleanup identity')
+def clean_processes(uid, deadline):
     open_pidfd = probe_pidfd()
-    deadline = time.monotonic() + 5
     while True:
         alive = False
         pids = []
@@ -147,6 +189,8 @@ def clean(uid):
                     signal.pidfd_send_signal(fd, signal.SIGKILL)
             except (FileNotFoundError, ProcessLookupError):
                 pass
+            except OSError as exc:
+                raise OSError(exc.errno, f'pid={entry.name} {exc.strerror}') from exc
             finally:
                 if fd is not None:
                     os.close(fd)
@@ -157,6 +201,9 @@ def clean(uid):
         if time.monotonic() >= deadline:
             raise RuntimeError('Executor UID still has live processes; refusing reuse')
         time.sleep(0.05)
+
+
+def clean_home(uid, _deadline):
     home = Path('/home/jms-executor') / f'jms_{uid - 100000}'
     if home.is_symlink():
         raise RuntimeError('Unexpected home symlink')
@@ -165,8 +212,41 @@ def clean(uid):
         if not shutil.rmtree.avoids_symlink_attacks:
             raise RuntimeError('Safe directory cleanup is unavailable')
         shutil.rmtree(home)
-    clean_shared(uid, time.monotonic() + 5)
+
+
+def clean(uid, session='manual'):
+    if os.geteuid() != 0 or not 100001 <= uid <= 165535:
+        print(f'jms-executor-clean uid={uid} session={session} action=abort invalid identity', file=sys.stderr)
+        raise RuntimeError('Invalid cleanup identity')
+    attempt = 1
+    for stage, action in (('processes', clean_processes), ('home', clean_home), ('shared', clean_shared)):
+        # Share the retry budget across stages. A process retry always rescans /proc.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                action(uid, deadline)
+                break
+            except Exception as exc:
+                delay = 0.1 * attempt
+                retry = (isinstance(exc, OSError) and exc.errno in TRANSIENT_ERRORS
+                         and attempt < MAX_ATTEMPTS and time.monotonic() + delay < deadline)
+                print(f'jms-executor-clean uid={uid} session={session} stage={stage} '
+                      f'attempt={attempt}/{MAX_ATTEMPTS} action={"retry" if retry else "abort"} '
+                      f'{error_detail(exc)}', file=sys.stderr, flush=True)
+                if not retry:
+                    raise
+                time.sleep(delay)
+                attempt += 1
+    if attempt > 1:
+        print(f'jms-executor-clean uid={uid} session={session} recovered attempt={attempt}',
+              file=sys.stderr, flush=True)
 
 
 if __name__ == '__main__':
-    clean(int(sys.argv[1]))
+    uid = int(sys.argv[1])
+    session = sys.argv[2] if len(sys.argv) > 2 else 'manual'
+    try:
+        clean(uid, session)
+    except Exception:
+        # The stage already logged the failure. A traceback can expose task paths.
+        sys.exit(1)

@@ -328,6 +328,25 @@ print('ISOLATION_OK')
         result = self.container('/usr/bin/python3', *wrapper, '-I', '-c', script, check=False)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
 
+    def test_busy_directory_exhausts_retries_before_uid_reuse(self):
+        directory = '/tmp/jms-cleanup-private-name'
+        self.container('mkdir', directory)
+        self.container('chown', '100016:100016', directory)
+        # A file owned by another UID must survive, leaving the directory nonempty.
+        self.container('touch', directory + '/other')
+        self.assertNotEqual(self.ssh('jms_16', 'jms-executor-info', check=False).returncode, 0)
+        logs = run('docker', 'logs', self.name)
+        failures = [line for line in (logs.stdout + logs.stderr).splitlines()
+                    if b'uid=100016 session=open stage=shared' in line]
+        self.assertEqual(len(failures), 3, failures)
+        for index, action in enumerate(('retry', 'retry', 'abort'), 1):
+            self.assertIn(f'attempt={index}/3 action={action}'.encode(), failures[index - 1])
+            self.assertIn(b'ENOTEMPTY', failures[index - 1])
+        self.assertNotIn(directory.encode(), logs.stdout + logs.stderr)
+        self.container('unlink', directory + '/other')
+        self.assertEqual(self.ssh('jms_16', 'jms-executor-info').returncode, 0)
+        self.wait_removed(directory)
+
     def test_zombie_leader_with_live_thread_is_cleaned(self):
         self.run_cleanup_test('''
 from pathlib import Path
@@ -367,6 +386,7 @@ try:
             cleanup['kill_as_uid'](100012, [pid], time.monotonic() + 5)
         except RuntimeError as exc:
             assert 'cleanup failed' in str(exc)
+            assert 'EPERM' in str(exc) and f'kill pid={pid}' in str(exc), exc
         else:
             raise AssertionError('Expected foreign PID to be rejected')
         assert other.poll() is None

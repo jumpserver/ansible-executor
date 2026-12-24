@@ -24,7 +24,7 @@ static void close_child_lease(void)
     active_lease = NULL;
 }
 
-static int clean_uid(const struct lease *lease)
+static int clean_uid(const struct lease *lease, char *session)
 {
     char number[32];
     pid_t pid;
@@ -33,25 +33,36 @@ static int clean_uid(const struct lease *lease)
     /* Keep the same flock through cleanup even if sshd dies. The atfork
      * handler closes the original FD; only the trusted cleaner gets fd 3. */
     guard = fcntl(lease->fd, F_DUPFD_CLOEXEC, 4);
-    if (guard == -1)
+    if (guard == -1) {
+        fprintf(stderr, "jms-executor-clean uid=%s session=%s fcntl errno=%d\n", number, session, errno);
         return -1;
+    }
     pid = fork();
     if (pid == 0) {
         char *args[] = {"/usr/bin/python3", "-I",
-            "/usr/local/libexec/jms-executor-clean", number, NULL};
+            "/usr/local/libexec/jms-executor-clean", number, session, NULL};
         char *env[] = {"PATH=/usr/bin:/bin", "LANG=C.UTF-8", NULL};
         if (dup2(guard, 3) == -1)
             _exit(127);
         execve(args[0], args, env);
         _exit(127);
     }
-    close(guard);
-    if (pid == -1)
+    if (pid == -1) {
+        fprintf(stderr, "jms-executor-clean uid=%s session=%s fork errno=%d\n", number, session, errno);
+        close(guard);
         return -1;
-    while (waitpid(pid, &status, 0) == -1) {
-        if (errno != EINTR)
-            return -1;
     }
+    close(guard);
+    while (waitpid(pid, &status, 0) == -1) {
+        if (errno != EINTR) {
+            fprintf(stderr, "jms-executor-clean uid=%s session=%s waitpid errno=%d\n", number, session, errno);
+            return -1;
+        }
+    }
+    if (WIFSIGNALED(status))
+        fprintf(stderr, "jms-executor-clean uid=%s session=%s signal=%d\n", number, session, WTERMSIG(status));
+    else if (WIFEXITED(status) && WEXITSTATUS(status) == 127)
+        fprintf(stderr, "jms-executor-clean uid=%s session=%s failed to start helper\n", number, session);
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
 }
 
@@ -61,7 +72,7 @@ static void release(pam_handle_t *pamh, void *data, int error)
     (void)pamh; (void)error;
     if (lease->fd >= 0) {
         if (geteuid() == 0)
-            (void)clean_uid(lease);
+            (void)clean_uid(lease, "release");
         close(lease->fd);
     }
     if (active_lease == lease)
@@ -96,7 +107,7 @@ PAM_EXTERN int pam_sm_open_session(pam_handle_t *pamh, int flags, int argc, cons
         return PAM_SESSION_ERR;
     }
     /* Recover a previous crashed session before making its UID available. */
-    if (clean_uid(lease) != 0) {
+    if (clean_uid(lease, "open") != 0) {
         close(lease->fd);
         free(lease);
         return PAM_SESSION_ERR;
@@ -123,7 +134,7 @@ PAM_EXTERN int pam_sm_close_session(pam_handle_t *pamh, int flags, int argc, con
     lease = (struct lease *)data;
     if (lease->fd < 0)
         return PAM_SUCCESS;
-    result = clean_uid(lease);
+    result = clean_uid(lease, "close");
     close(lease->fd);
     lease->fd = -1;
     return result == 0 ? PAM_SUCCESS : PAM_SESSION_ERR;
