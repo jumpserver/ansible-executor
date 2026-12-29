@@ -86,10 +86,27 @@ class ProtocolTest(unittest.TestCase):
         valid = {'event': 'runner_on_ok', 'counter': 1, 'uuid': str(uuid.uuid4())}
         for patch in ({'counter': '../../../escaped'}, {'counter': True},
                       {'uuid': '../escaped'}, {'event': '../escaped'},
+                      {'uuid': valid['uuid'] + '_'}, {'uuid': valid['uuid'] + '_x'},
+                      {'uuid': valid['uuid'] + '_2/../../escaped'}, {'uuid': valid['uuid'] + '_2\n'},
+                      {'uuid': valid['uuid'] + '_' + '1' * 11}, {'uuid': '_2'},
                       {'event': 'write_pid'}, {'event_data': []}):
             with self.subTest(patch=patch), tempfile.TemporaryDirectory() as root:
                 with self.assertRaises(ProtocolError):
                     receive(io.BytesIO(message(valid | patch)), root, quiet=True)
+
+    def test_accepts_runner_suffix_for_repeated_plays_and_tasks(self):
+        identifier = str(uuid.uuid4())
+        raw = zipped([('rc', '0')])
+        stream = message({'status': 'successful'})
+        for counter, value in enumerate((identifier, identifier + '_2', identifier + '_13'), 1):
+            stream += message({'event': 'playbook_on_task_start', 'counter': counter, 'uuid': value})
+        stream += message({'zipfile': len(raw)}) + base64.b64encode(raw) + message({'eof': True})
+        events = []
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(receive(io.BytesIO(stream), root, events.append, quiet=True), ('successful', 0))
+            self.assertEqual([event['uuid'] for event in events],
+                             [identifier, identifier + '_2', identifier + '_13'])
+            self.assertTrue((Path(root) / 'artifacts' / 'job_events' / f'2-{identifier}_2.json').is_file())
 
     def test_streams_callbacks_without_remote_pid_or_environment_and_checks_rc(self):
         event = {'event': 'runner_on_ok', 'counter': 1, 'uuid': str(uuid.uuid4()), 'pid': 123}
